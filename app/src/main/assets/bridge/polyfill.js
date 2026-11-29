@@ -1053,7 +1053,7 @@
     };
 })(typeof globalThis !== "undefined" ? globalThis : this);
 
-/* Experimental dedicated-worker Web Serial relay, v2-preview.
+/* Experimental dedicated-worker Web Serial relay, v2.1-preview.
  * Only installed on the already authorized top-level HTTPS document.
  * No worker requestPort, no new native grants, no WebUSB in workers.
  */
@@ -1092,17 +1092,101 @@
       class Port extends EventTarget {
         constructor(d) {
           super(); this._id = d.id; this._info = d.info;
-          this.readable = null; this.writable = null;
+          this._session = null; this._opening = false;
           this.onconnect = null; this.ondisconnect = null;
         }
         getInfo() { return {...this._info}; }
+        get closed() { return !this._session; }
+        get readable() {
+          const s = this._session;
+          if (!s || !s.active || s.readEnded) return null;
+          if (s.readable) return s.readable;
+          const epoch = {};
+          s.readEpoch = epoch;
+          const stream = new ReadableStream({
+            start: c => { epoch.controller = c; },
+            pull: async c => {
+              // Only one underlying read at a time, even across cancel/reopen.
+              // If a reader is canceled mid-read, the next reader receives
+              // the pending chunk instead of silently losing serial data.
+              if (!s.active || s.readEpoch !== epoch) return;
+              const pending = s.pendingRead || (s.pendingRead = s.reader.read());
+              try {
+                const result = await pending;
+                if (!s.active || s.readEpoch !== epoch) return;
+                if (s.pendingRead === pending) s.pendingRead = null;
+                if (result.done) {
+                  s.readEnded = true; s.readable = null;
+                  c.close();
+                } else c.enqueue(result.value);
+              } catch (error) {
+                if (!s.active || s.readEpoch !== epoch) return;
+                s.pendingRead = null; s.readEnded = true; s.readable = null;
+                c.error(error);
+              }
+            },
+            cancel: () => {
+              // Cancel only this logical stream. The physical reader remains
+              // available for the next CLI/RPC phase.
+              if (s.readEpoch === epoch) {
+                s.readEpoch = null; s.readable = null;
+              }
+            }
+          }, {highWaterMark:0});
+          s.readable = stream;
+          return stream;
+        }
+        get writable() {
+          const s = this._session;
+          if (!s || !s.active || s.writeEnded) return null;
+          if (s.writable) return s.writable;
+          const epoch = {};
+          s.writeEpoch = epoch;
+          function finish() {
+            if (s.writeEpoch === epoch) {
+              s.writeEpoch = null; s.writable = null;
+            }
+          }
+          s.writable = new WritableStream({
+            write: async chunk => {
+              if (!s.active || s.writeEpoch !== epoch) throw new DOMException('Serial stream closed','InvalidStateError');
+              try { await s.writer.write(chunk); }
+              catch (error) { s.writeEnded = true; finish(); throw error; }
+            },
+            close: finish,
+            abort: finish
+          });
+          return s.writable;
+        }
         async open(options) {
-          if (this.readable || this.writable) throw new DOMException('Already open','InvalidStateError');
-          const s = await rpc('open', {id:this._id, options});
-          this.readable = s.readable; this.writable = s.writable;
+          if (this._session || this._opening) throw new DOMException('The port is already open','InvalidStateError');
+          this._opening = true;
+          try {
+            const s = await rpc('open', {id:this._id, options});
+            this._session = {
+              active:true, reader:s.readable.getReader(), writer:s.writable.getWriter(),
+              pendingRead:null, readable:null, writable:null, readEpoch:null, writeEpoch:null,
+              readEnded:false, writeEnded:false
+            };
+          } finally { this._opening = false; }
+        }
+        _endSession() {
+          const s = this._session;
+          this._session = null;
+          if (!s) return;
+          s.active = false;
+          if (s.readEpoch) {
+            try { s.readEpoch.controller.close(); } catch (_) {}
+          }
+          // Never wait for remote cancellation before asking native to close.
+          // Best effort only; the native close also shuts down the USB session.
+          s.reader.cancel().catch(()=>{}).finally(()=>{try{s.reader.releaseLock();}catch(_){}});
+          s.writer.abort().catch(()=>{}).finally(()=>{try{s.writer.releaseLock();}catch(_){}});
         }
         async close() {
-          await rpc('close',{id:this._id}); this.readable = this.writable = null;
+          if (!this._session) return;
+          await rpc('close',{id:this._id});
+          this._endSession();
         }
         setSignals(signals) { return rpc('setSignals',{id:this._id,signals}); }
         getSignals() { return rpc('getSignals',{id:this._id}); }
@@ -1119,7 +1203,7 @@
       channel.onmessage = ({data:m}) => {
         if (m.event) {
           const port = portFor(m.port);
-          if (m.event === 'disconnect') port.readable = port.writable = null;
+          if (m.event === 'disconnect') port._endSession();
           // Port events use the port as target; navigator-level event carries port.
           const pe = new Event(m.event);
           port.dispatchEvent(pe);
