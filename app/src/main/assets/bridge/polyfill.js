@@ -1052,3 +1052,198 @@
         devicesByHandle,
     };
 })(typeof globalThis !== "undefined" ? globalThis : this);
+
+/* Experimental dedicated-worker Web Serial relay, v2-preview.
+ * Only installed on the already authorized top-level HTTPS document.
+ * No worker requestPort, no new native grants, no WebUSB in workers.
+ */
+(function installWorkerSerial(g) {
+  'use strict';
+  const bridge = g.__trustedConfiguratorBridge;
+  if (!bridge || !bridge.serial || !g.document || g.top !== g ||
+      g.location.protocol !== 'https:' || !g.Worker || !g.MessageChannel ||
+      g.__workerSerialRelayInstalled) return;
+  g.__workerSerialRelayInstalled = true;
+  const NativeWorker = g.Worker;
+  const nativeTerminate = NativeWorker.prototype.terminate;
+  const serial = bridge.serial;
+
+  // This function is serialized as a self-contained worker bootstrap.
+  function workerBootstrap(url, moduleWorker) {
+    'use strict';
+    const queued = [];
+    function hold(e) { e.stopImmediatePropagation(); queued.push(e); }
+    function init(e) {
+      e.stopImmediatePropagation();
+      self.removeEventListener('message', init, {capture:true});
+      self.addEventListener('message', hold, {capture:true});
+      const channel = e.data && e.data.port;
+      if (!channel) throw new Error('Missing serial relay channel');
+      let seq = 0;
+      const pending = new Map(), ports = new Map();
+      function rpc(op, args = {}) {
+        return new Promise((resolve, reject) => {
+          const id = ++seq;
+          pending.set(id, {resolve, reject});
+          try { channel.postMessage({id, op, args}); }
+          catch (err) { pending.delete(id); reject(err); }
+        });
+      }
+      class Port extends EventTarget {
+        constructor(d) {
+          super(); this._id = d.id; this._info = d.info;
+          this.readable = null; this.writable = null;
+          this.onconnect = null; this.ondisconnect = null;
+        }
+        getInfo() { return {...this._info}; }
+        async open(options) {
+          if (this.readable || this.writable) throw new DOMException('Already open','InvalidStateError');
+          const s = await rpc('open', {id:this._id, options});
+          this.readable = s.readable; this.writable = s.writable;
+        }
+        async close() {
+          await rpc('close',{id:this._id}); this.readable = this.writable = null;
+        }
+        setSignals(signals) { return rpc('setSignals',{id:this._id,signals}); }
+        getSignals() { return rpc('getSignals',{id:this._id}); }
+      }
+      function portFor(d) {
+        if (!ports.has(d.id)) ports.set(d.id, new Port(d));
+        return ports.get(d.id);
+      }
+      class Serial extends EventTarget {
+        constructor() { super(); this.onconnect = null; this.ondisconnect = null; }
+        async getPorts(options) { return (await rpc('getPorts',{options})).map(portFor); }
+      }
+      const api = new Serial();
+      channel.onmessage = ({data:m}) => {
+        if (m.event) {
+          const port = portFor(m.port);
+          if (m.event === 'disconnect') port.readable = port.writable = null;
+          // Port events use the port as target; navigator-level event carries port.
+          const pe = new Event(m.event);
+          port.dispatchEvent(pe);
+          if (typeof port['on'+m.event] === 'function') port['on'+m.event](pe);
+          const se = new Event(m.event);
+          Object.defineProperty(se,'port',{value:port});
+          api.dispatchEvent(se);
+          if (typeof api['on'+m.event] === 'function') api['on'+m.event](se);
+          return;
+        }
+        const p = pending.get(m.id); if (!p) return; pending.delete(m.id);
+        if (m.ok) p.resolve(m.result);
+        else p.reject(new DOMException(m.message || 'USB relay failed',m.name || 'NetworkError'));
+      };
+      // The original WebView does not provide Web Serial in dedicated workers.
+      Object.defineProperty(navigator,'serial',{value:api,configurable:true});
+      self.SerialPort = Port;
+      function ready() {
+        self.removeEventListener('message',hold,{capture:true});
+        for (const m of queued) self.dispatchEvent(new MessageEvent('message',{
+          data:m.data,ports:m.ports,origin:m.origin,lastEventId:m.lastEventId,source:m.source
+        }));
+        queued.length=0;
+      }
+      if (moduleWorker) import(url).then(ready).catch(err => { setTimeout(()=>{throw err;},0); });
+      else {
+        const originalImport = self.importScripts.bind(self);
+        self.importScripts = (...urls) => originalImport(...urls.map(x=>new URL(x,url).href));
+        originalImport(url); ready();
+      }
+    }
+    self.addEventListener('message',init,{capture:true,once:true});
+  }
+
+  function RelayWorker(input, options) {
+    if (!new.target) throw new TypeError('Worker requires new');
+    const url = new URL(input, g.document.baseURI);
+    // Preserve native behavior for blob/data/cross-origin workers and subframes.
+    if (url.protocol !== 'https:' || url.origin !== g.location.origin ||
+        (options && options.type && !['classic','module'].includes(options.type)))
+      return new NativeWorker(input,options);
+    const source = '(' + workerBootstrap.toString() + ')(' + JSON.stringify(url.href) + ',' +
+      JSON.stringify(!!(options && options.type === 'module')) + ');';
+    const blob = URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+    let worker;
+    try { worker = new NativeWorker(blob,options); }
+    catch (error) { URL.revokeObjectURL(blob); return new NativeWorker(input,options); }
+    const channel = new MessageChannel();
+    const ids = new Map(), byId = new Map(), owned = new Set(), opening = new Set();
+    let stopped = false, next = 0;
+    function descriptor(port) {
+      if (!ids.has(port)) { const id = ++next; ids.set(port,id); byId.set(id,port); }
+      return {id:ids.get(port),info:port.getInfo()};
+    }
+    function emit(type,event) {
+      const p = event.target;
+      if (ids.has(p)) channel.port1.postMessage({event:type,port:descriptor(p)});
+      if (type === 'disconnect') owned.delete(p);
+    }
+    const onConnect = e => emit('connect',e), onDisconnect = e => emit('disconnect',e);
+    serial.addEventListener('connect',onConnect);
+    serial.addEventListener('disconnect',onDisconnect);
+    function cleanup() {
+      if (stopped) return; stopped = true;
+      URL.revokeObjectURL(blob);
+      serial.removeEventListener('connect',onConnect);
+      serial.removeEventListener('disconnect',onDisconnect);
+      channel.port1.close();
+      for (const p of owned) Promise.resolve(p.close()).catch(()=>{});
+      owned.clear();
+      g.removeEventListener('pagehide',cleanup);
+    }
+    channel.port1.onmessage = async ({data:m}) => {
+      if (stopped || !m || !Number.isSafeInteger(m.id)) return;
+      const a = m.args || {}; let result, transfer=[];
+      try {
+        if (m.op === 'getPorts') {
+          let ports = await serial.getPorts();
+          const filters = a.options && a.options.filters;
+          if (Array.isArray(filters) && filters.length) ports = ports.filter(p=>filters.some(f=>{
+            const i=p.getInfo(); return (f.usbVendorId===undefined || f.usbVendorId===i.usbVendorId) &&
+              (f.usbProductId===undefined || f.usbProductId===i.usbProductId);
+          }));
+          result = ports.map(descriptor);
+        } else {
+          const p = byId.get(a.id);
+          // Revalidate the existing grant; do not accept a raw native handle.
+          if (!p || !(await serial.getPorts()).includes(p)) throw new DOMException('Port not authorized','NotAllowedError');
+          if (stopped) return;
+          if (m.op === 'open') {
+            if (owned.has(p) || opening.has(p)) throw new DOMException('Already open','InvalidStateError');
+            const opts = {...a.options}, info=p.getInfo();
+            // Flipper web tools use baudRate 1 as a virtual-CDC placeholder.
+            if (info.usbVendorId===0x0483 && info.usbProductId===0x5740 && opts.baudRate===1) opts.baudRate=115200;
+            opening.add(p);
+            try { await p.open(opts); } finally { opening.delete(p); }
+            if (stopped) { await p.close(); return; }
+            owned.add(p);
+            result={readable:p.readable,writable:p.writable}; transfer=[result.readable,result.writable];
+          } else {
+            if (!owned.has(p)) throw new DOMException('Port not opened by this worker','InvalidStateError');
+            if (m.op==='close') { await p.close(); owned.delete(p); }
+            else if (m.op==='setSignals') await p.setSignals(a.signals);
+            else if (m.op==='getSignals') result=await p.getSignals();
+            else throw new DOMException('Unsupported worker operation','NotSupportedError');
+          }
+        }
+        if (!stopped) channel.port1.postMessage({id:m.id,ok:true,result},transfer);
+      } catch(e) {
+        if (m.op==='open' && transfer.length) {
+          const p=byId.get(a.id); if (owned.delete(p)) await Promise.resolve(p.close()).catch(()=>{});
+        }
+        if (!stopped) channel.port1.postMessage({id:m.id,ok:false,name:e.name,message:e.message});
+      }
+    };
+    worker.terminate = function(){ cleanup(); return nativeTerminate.call(worker); };
+    worker.addEventListener('error',cleanup,{once:true});
+    g.addEventListener('pagehide',cleanup,{once:true});
+    try { worker.postMessage({port:channel.port2},[channel.port2]); }
+    catch(e){ cleanup(); nativeTerminate.call(worker); throw e; }
+    return worker;
+  }
+  RelayWorker.prototype=NativeWorker.prototype;
+  Object.setPrototypeOf(RelayWorker,NativeWorker);
+  g.Worker=RelayWorker;
+})(globalThis);
+
